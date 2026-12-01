@@ -261,7 +261,8 @@ def map_first_day_tenor(trading_days: pd.DatetimeIndex, tenor: str, margin_days_
 
         values.append(value)
     
-    pd.Series(values, index=days).to_csv("tenor_periods.csv", header=["period"])
+    # Debugging: Save the mapped tenor periods to a CSV for inspection
+    # pd.Series(values, index=days).to_csv("tenor_periods.csv", header=["period"])
 
     return pd.Series(values, index=days)
 
