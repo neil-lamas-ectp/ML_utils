@@ -182,18 +182,36 @@ def format_time(elapsed) -> str:
     return time_str
 
 
+def parse_relative_tenor(tenor: str) -> tuple[str, int]:
+    """Parse relative tenors such as M+0, M+1, Q+2, and Y+1."""
+    tenor = tenor.strip().upper()
+    if len(tenor) < 2:
+        raise ValueError(f"Invalid relative tenor: {tenor}")
+
+    tenor_type = tenor[0]
+    if tenor_type not in "MQY":
+        raise ValueError(f"Invalid relative tenor type: {tenor_type}")
+
+    offset_text = tenor[1:].replace(" ", "")
+    if not offset_text.startswith("+") or not offset_text[1:].isdigit():
+        raise ValueError(f"Relative tenor must use an explicit + offset: {tenor}")
+    offset = int(offset_text[1:])
+
+    return tenor_type, offset
+
+
+
 def map_first_day_tenor(trading_days: pd.DatetimeIndex, tenor: str, margin_days_roll: int) -> pd.Series:
     """
-    Rolling with first day of tenor.
-    For instance, 
-        - M2 on 04 Jan 2000 will have value 01 March 2000, 
-        - Q1 on 7th Jan 2026 will give 01 April 2026, 
-        - Y1 on 22nd of April 2025 will give 01-01-2026
+    Map a relative tenor to the first day of the active period.
+
+    Examples:
+        - M+0 on 04 Jan 2000 gives 01 Jan 2000
+        - M+1 on 04 Jan 2000 gives 01 Feb 2000
+        - Q+1 on 7 Jan 2026 gives 01 Apr 2026
+        - Y+1 on 22 Apr 2025 gives 01 Jan 2026
     """
-    # Input validation: tenor has right format
-    tenor_type = tenor[0].upper()
-    n = int(tenor[1:])
-    assert tenor_type in "MQY" and tenor[1:].isdigit()
+    tenor_type, n = parse_relative_tenor(tenor)
     
     if margin_days_roll > 0:
         trailing_days = pd.bdate_range(
@@ -228,36 +246,16 @@ def map_first_day_tenor(trading_days: pd.DatetimeIndex, tenor: str, margin_days_
         for orig, d in zip(days, days_shifted)
     ])
 
-    if tenor_type == 'M':
-        periods = pd.date_range(
-            trading_days[0], 
-            trading_days[-1] + pd.DateOffset(months=n+1), 
-            freq='MS'
-        )
-
-    elif tenor_type == 'Q':
-        months = pd.date_range(
-            trading_days[0], 
-            trading_days[-1] + pd.DateOffset(months=3*(n+1)), 
-            freq='MS'
-        )
-        periods = months[months.month.isin([1,4,7,10])] # Keeps only first month of each trimester
-
-    elif tenor_type == 'Y':
-        periods = pd.date_range(
-            trading_days[0], 
-            trading_days[-1] + pd.DateOffset(years=n+1), 
-            freq='YS'
-        )
-
     values = []
 
     for d in days_shifted:
-        if n == 0:
-            value = pd.Timestamp(d.year, d.month, 1)
+        if tenor_type == "M":
+            value = pd.Timestamp(d.year, d.month, 1) + pd.DateOffset(months=n)
+        elif tenor_type == "Q":
+            quarter_month = 3 * ((d.month - 1) // 3) + 1
+            value = pd.Timestamp(d.year, quarter_month, 1) + pd.DateOffset(months=3 * n)
         else:
-            future_periods = periods[periods > d]
-            value = future_periods[n - 1]
+            value = pd.Timestamp(d.year + n, 1, 1)
 
         values.append(value)
     
@@ -271,14 +269,14 @@ def map_tenor_period(trading_days: pd.DatetimeIndex, tenor: str, margin_days_rol
     """
     Rolling with first day of tenor.
     For instance, 
-        - M2 on 04 Jan 2000 will have value 01 March 2000, 
-        - Q1 on 7th Jan 2026 will give 01 April 2026, 
-        - Y1 on 22nd of April 2025 will give 01-01-2026
+        - M+2 on 04 Jan 2000 will have value 01 March 2000,
+        - Q+1 on 7th Jan 2026 will give 01 April 2026,
+        - Y+1 on 22nd of April 2025 will give 01-01-2026
     """
     first_day_tenor = map_first_day_tenor(trading_days, tenor, margin_days_roll)
     series=first_day_tenor.copy()
 
-    tenor_type = tenor[0].upper()
+    tenor_type, _ = parse_relative_tenor(tenor)
     if tenor_type == 'M':
         series = first_day_tenor.dt.strftime('%b %y')
     elif tenor_type == 'Q':
