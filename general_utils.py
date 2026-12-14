@@ -28,22 +28,27 @@ def timeit(func):
 
 def make_rel_tenor(
     df: pd.DataFrame,
+    start_date: pd.Timestamp,
+    end_date: pd.Timestamp,
     rel_tenors: list[str],
     rolling_offset: int,
     value_col: str,
+    debug_dir: Path,
+    is_debug: bool = True,
 ) -> pd.DataFrame:
     df = df.copy()
-
-    trading_days = pd.DatetimeIndex(df["date"].unique()).sort_values()
 
     # init tenor and ensures type for future data storing
     df["tenor"] = pd.Series(pd.NA, index=df.index, dtype="string")
 
     for tenor in rel_tenors:
         tenor_periods = map_tenor_period(
-            trading_days,
+            start_date,
+            end_date,
             tenor,
             rolling_offset,
+            debug_dir,
+            is_debug,
         )
         mask = df["period"].eq(df["date"].map(tenor_periods))
         df.loc[mask, "tenor"] = tenor
@@ -201,50 +206,96 @@ def parse_relative_tenor(tenor: str) -> tuple[str, int]:
 
 
 
-def map_first_day_tenor(trading_days: pd.DatetimeIndex, tenor: str, margin_days_roll: int) -> pd.Series:
+def _load_baltic_exchange_holidays(year) -> pd.DatetimeIndex:
+    calendar_path = Path(__file__).resolve().parent / "data" / f"{year}_baltic_exchange_calendar.csv"
+    if not calendar_path.is_file():
+        raise FileNotFoundError(f"Baltic Exchange calendar not found: {calendar_path}")
+
+    calendar = pd.read_csv(calendar_path)
+    required_columns = {"start", "end"}
+    missing_columns = required_columns.difference(calendar.columns)
+    if missing_columns:
+        raise ValueError(
+            f"Calendar must contain {sorted(required_columns)} columns: {calendar_path}"
+        )
+
+    holiday_dates = []
+    for start, end in zip(calendar["start"], calendar["end"]):
+        holiday_dates.extend(pd.date_range(pd.Timestamp(start), pd.Timestamp(end), freq="D"))
+
+    return pd.DatetimeIndex(holiday_dates).drop_duplicates()
+
+
+def _shift_baltic_bdays(date: pd.Timestamp, periods: int, holidays: pd.DatetimeIndex) -> pd.Timestamp:
+    cursor = date.normalize()
+    direction = 1 if periods >= 0 else -1
+    remaining = abs(periods)
+
+    while remaining:
+        cursor += pd.Timedelta(days=direction)
+        if cursor.weekday() < 5 and cursor not in holidays:
+            remaining -= 1
+
+    year_holidays = holidays[holidays.year == cursor.year].sort_values()
+    holiday_groups = []
+    for holiday in year_holidays:
+        if not holiday_groups or holiday - holiday_groups[-1][-1] > pd.Timedelta(days=1):
+            holiday_groups.append([holiday])
+        else:
+            holiday_groups[-1].append(holiday)
+
+    if holiday_groups:
+        first_holiday = holiday_groups[-1][0]
+        rollover = first_holiday - pd.Timedelta(days=1)
+        while rollover.weekday() >= 5 or rollover in holidays:
+            rollover -= pd.Timedelta(days=1)
+
+        rollover = rollover.normalize()
+        if rollover.year == cursor.year and cursor >= rollover:
+            return pd.Timestamp(cursor.year + 1, 1, 1)
+
+    return cursor
+
+
+def map_first_day_tenor(
+    start_date: pd.Timestamp,
+    end_date: pd.Timestamp,
+    tenor: str,
+    margin_days_roll: int,
+    debug_dir: Path,
+    is_debug: bool = False,
+) -> pd.Series:
     """
     Map a relative tenor to the first day of the active period.
 
     Examples:
-        - M+0 on 04 Jan 2000 gives 01 Jan 2000
-        - M+1 on 04 Jan 2000 gives 01 Feb 2000
-        - Q+1 on 7 Jan 2026 gives 01 Apr 2026
-        - Y+1 on 22 Apr 2025 gives 01 Jan 2026
+        - M+0, roll=0 on 29 Sep 2026 gives 01 Sep 2026
+        - M+0, roll=0 on 30 Sep 2026 gives 01 Oct 2026        
+        - M+0, roll=1 on 29 Sep 2026 gives 01 Oct 2026
+        - M+1, roll=1 on 23 Dec 2026 gives 01 Feb 2027
+        - Q+1, roll=5 on 7 Jan 2026 gives 01 Apr 2026
     """
     tenor_type, n = parse_relative_tenor(tenor)
     
-    if margin_days_roll > 0:
-        trailing_days = pd.bdate_range(
-            trading_days.max() + pd.offsets.BDay(),
-            periods=margin_days_roll,
-        )
-        trading_days_ext = trading_days.append(trailing_days)
-        days = trading_days_ext[:-margin_days_roll]
-        days_shifted = trading_days_ext[margin_days_roll:]
-    elif margin_days_roll < 0:
-        roll_back_days = -margin_days_roll
-        leading_days = pd.bdate_range(
-            end=trading_days.min() - pd.offsets.BDay(),
-            periods=roll_back_days,
-        )
-        trading_days_ext = leading_days.append(trading_days)
-        days = trading_days_ext[roll_back_days:]
-        days_shifted = trading_days_ext[:-roll_back_days]
-    else:
-        trading_days_ext = trading_days
-        days = trading_days_ext
-        days_shifted = trading_days_ext
+    start = pd.Timestamp(start_date).normalize()
+    end = pd.Timestamp(end_date).normalize()
+    if start > end:
+        raise ValueError("start_date must be on or before end_date")
 
-    dec_cutoff = (
-        pd.Series(trading_days_ext, index=trading_days_ext)
-        .groupby(trading_days_ext.year)
-        .apply(lambda x: x[x <= pd.Timestamp(x.name, 12, 24)].max())
-    )
+    baltic_holidays = pd.DatetimeIndex([
+        holiday
+        for year in range(start.year, end.year + 1)
+        for holiday in _load_baltic_exchange_holidays(year)
+    ]).drop_duplicates()
 
+    calendar_days = pd.date_range(start, end, freq="B")
+    days = calendar_days[~calendar_days.isin(baltic_holidays)]
     days_shifted = pd.DatetimeIndex([
-        pd.Timestamp(orig.year + 1, 1, 1) if orig.month == 12 and orig >= dec_cutoff.loc[orig.year] else d
-        for orig, d in zip(days, days_shifted)
+        _shift_baltic_bdays(date, margin_days_roll, baltic_holidays)
+        for date in days
     ])
+
+    days_shifted = pd.DatetimeIndex(days_shifted)
 
     values = []
 
@@ -259,21 +310,39 @@ def map_first_day_tenor(trading_days: pd.DatetimeIndex, tenor: str, margin_days_
 
         values.append(value)
     
+    mapped = pd.Series(values, index=days, dtype="datetime64[ns]")
+
+    full_calendar = pd.date_range(start, end, freq="D")
+    mapped = mapped.reindex(full_calendar).ffill()
+
     # Debugging: Save the mapped tenor periods to a CSV for inspection
-    # pd.Series(values, index=days).to_csv("tenor_periods.csv", header=["period"])
+    if is_debug:
+        tenor_mapping_dir = debug_dir / "tenor_period_mapping"
+        tenor_mapping_dir.mkdir(parents=True, exist_ok=True)
+        mapped.to_csv(
+            tenor_mapping_dir / f"{tenor}_roll{margin_days_roll}_mapped_periods.csv",
+            header=["period"],
+        )
 
-    return pd.Series(values, index=days)
+    return mapped
 
 
-def map_tenor_period(trading_days: pd.DatetimeIndex, tenor: str, margin_days_roll: int) -> pd.Series:
+def map_tenor_period(
+    start_date: pd.Timestamp,
+    end_date: pd.Timestamp,
+    tenor: str,
+    margin_days_roll: int,
+    debug_dir: Path,
+    is_debug: bool = True,
+) -> pd.Series:
     """
-    Rolling with first day of tenor.
+    Rolling with first day of tenor accounting for days where BPI index is published (weekdays - Baltic holidays)
     For instance, 
         - M+2 on 04 Jan 2000 will have value 01 March 2000,
         - Q+1 on 7th Jan 2026 will give 01 April 2026,
         - Y+1 on 22nd of April 2025 will give 01-01-2026
     """
-    first_day_tenor = map_first_day_tenor(trading_days, tenor, margin_days_roll)
+    first_day_tenor = map_first_day_tenor(start_date, end_date, tenor, margin_days_roll, debug_dir, is_debug)
     series=first_day_tenor.copy()
 
     tenor_type, _ = parse_relative_tenor(tenor)
