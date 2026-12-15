@@ -26,6 +26,33 @@ def timeit(func):
     return wrapper
 
 
+def get_dist_to_next_month_and_quarter(
+    start_date: pd.Timestamp,
+    end_date: pd.Timestamp,
+    debug_dir: Path,
+) -> pd.DataFrame:
+    """Return calendar-day distances to the next month and quarter starts."""
+    next_month = map_first_day_tenor(
+        start_date=start_date,
+        end_date=end_date,
+        tenor="m+1",
+        margin_days_roll=0,
+        debug_dir=debug_dir,
+    )
+    next_quarter = map_first_day_tenor(
+        start_date=start_date,
+        end_date=end_date,
+        tenor="q+1",
+        margin_days_roll=0,
+        debug_dir=debug_dir,
+    )
+
+    return pd.DataFrame({
+        "DAYS_TO_NEXT_MONTH": (next_month - next_month.index.to_series()).dt.days,
+        "DAYS_TO_NEXT_QUARTER": (next_quarter - next_quarter.index.to_series()).dt.days,
+    })
+
+
 def make_rel_tenor(
     df: pd.DataFrame,
     rel_tenors: list[str],
@@ -34,6 +61,12 @@ def make_rel_tenor(
     debug_dir: Path,
     is_debug: bool = True,
 ) -> pd.DataFrame:
+    """
+    For each date, map the absolute period to a relative tenor.
+
+    `df` contains long-form `date`, `period`, and `value_col` data. Returns a
+    date-indexed DataFrame with relative tenors as columns and matching values.
+    """
     df = df.copy()
 
     start_date = pd.Timestamp(df["date"].min())
