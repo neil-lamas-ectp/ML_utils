@@ -28,8 +28,6 @@ def timeit(func):
 
 def make_rel_tenor(
     df: pd.DataFrame,
-    start_date: pd.Timestamp,
-    end_date: pd.Timestamp,
     rel_tenors: list[str],
     rolling_offset: int,
     value_col: str,
@@ -37,6 +35,9 @@ def make_rel_tenor(
     is_debug: bool = True,
 ) -> pd.DataFrame:
     df = df.copy()
+
+    start_date = pd.Timestamp(df["date"].min())
+    end_date = pd.Timestamp(df["date"].max())
 
     # init tenor and ensures type for future data storing
     df["tenor"] = pd.Series(pd.NA, index=df.index, dtype="string")
@@ -333,7 +334,7 @@ def map_tenor_period(
     tenor: str,
     margin_days_roll: int,
     debug_dir: Path,
-    is_debug: bool = True,
+    is_debug: bool = False,
 ) -> pd.Series:
     """
     Rolling with first day of tenor accounting for days where BPI index is published (weekdays - Baltic holidays)
