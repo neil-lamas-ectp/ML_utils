@@ -2,11 +2,9 @@ import plotly.graph_objects as go
 from pathlib import Path
 import pandas as pd
 import numpy as np
-import matplotlib.pyplot as plt
-import matplotlib.dates as mdates
 import numpy as np
 import time
-from functools import wraps
+from functools import lru_cache, wraps
 from typing import Any
 from datetime import datetime
 
@@ -291,30 +289,14 @@ def _shift_baltic_bdays(date: pd.Timestamp, periods: int, holidays: pd.DatetimeI
     return cursor
 
 
-def map_first_day_tenor(
-    start_date: pd.Timestamp,
-    end_date: pd.Timestamp,
+@lru_cache(maxsize=64)
+def _cached_map_first_day_tenor(
+    start: pd.Timestamp,
+    end: pd.Timestamp,
     tenor: str,
     margin_days_roll: int,
-    debug_dir: Path,
-    is_debug: bool = False,
 ) -> pd.Series:
-    """
-    Map a relative tenor to the first day of the active period.
-
-    Examples:
-        - M+0, roll=0 on 29 Sep 2026 gives 01 Sep 2026
-        - M+0, roll=0 on 30 Sep 2026 gives 01 Oct 2026        
-        - M+0, roll=1 on 29 Sep 2026 gives 01 Oct 2026
-        - M+1, roll=1 on 23 Dec 2026 gives 01 Feb 2027
-        - Q+1, roll=5 on 7 Jan 2026 gives 01 Apr 2026
-    """
     tenor_type, n = parse_relative_tenor(tenor)
-    
-    start = pd.Timestamp(start_date).normalize()
-    end = pd.Timestamp(end_date).normalize()
-    if start > end:
-        raise ValueError("start_date must be on or before end_date")
 
     baltic_holidays = pd.DatetimeIndex([
         holiday
@@ -325,31 +307,43 @@ def map_first_day_tenor(
     calendar_days = pd.date_range(start, end, freq="B")
     days = calendar_days[~calendar_days.isin(baltic_holidays)]
     days_shifted = pd.DatetimeIndex([
-        _shift_baltic_bdays(date, margin_days_roll, baltic_holidays)
-        for date in days
+        _shift_baltic_bdays(day, margin_days_roll, baltic_holidays)
+        for day in days
     ])
 
-    days_shifted = pd.DatetimeIndex(days_shifted)
-
     values = []
-
-    for d in days_shifted:
+    for day in days_shifted:
         if tenor_type == "M":
-            value = pd.Timestamp(d.year, d.month, 1) + pd.DateOffset(months=n)
+            value = pd.Timestamp(day.year, day.month, 1) + pd.DateOffset(months=n)
         elif tenor_type == "Q":
-            quarter_month = 3 * ((d.month - 1) // 3) + 1
-            value = pd.Timestamp(d.year, quarter_month, 1) + pd.DateOffset(months=3 * n)
+            quarter_month = 3 * ((day.month - 1) // 3) + 1
+            value = pd.Timestamp(day.year, quarter_month, 1) + pd.DateOffset(months=3 * n)
         else:
-            value = pd.Timestamp(d.year + n, 1, 1)
-
+            value = pd.Timestamp(day.year + n, 1, 1)
         values.append(value)
-    
+
     mapped = pd.Series(values, index=days, dtype="datetime64[ns]")
-
     full_calendar = pd.date_range(start, end, freq="D")
-    mapped = mapped.reindex(full_calendar).ffill()
+    return mapped.reindex(full_calendar).ffill()
 
-    # Debugging: Save the mapped tenor periods to a CSV for inspection
+def map_first_day_tenor(
+    start_date: pd.Timestamp,
+    end_date: pd.Timestamp,
+    tenor: str,
+    margin_days_roll: int,
+    debug_dir: Path,
+    is_debug: bool = False,
+) -> pd.Series:
+    """Map a relative tenor to the first day of its active period."""
+    start = pd.Timestamp(start_date).normalize()
+    end = pd.Timestamp(end_date).normalize()
+    if start > end:
+        raise ValueError("start_date must be on or before end_date")
+
+    mapped = _cached_map_first_day_tenor(
+        start, end, tenor, int(margin_days_roll)
+    ).copy()
+
     if is_debug:
         tenor_mapping_dir = debug_dir / "tenor_period_mapping"
         tenor_mapping_dir.mkdir(parents=True, exist_ok=True)
@@ -359,7 +353,6 @@ def map_first_day_tenor(
         )
 
     return mapped
-
 
 def map_tenor_period(
     start_date: pd.Timestamp,
@@ -615,95 +608,6 @@ def _shade_missing_business_days(ax, series, alpha_missing=0.2):
         ax.axvspan(dt, dt + pd.Timedelta(days=1), color='red', alpha=alpha_missing, zorder=0)
 
 
-def plot_series(
-        series, 
-        filename, 
-        title=None, 
-        is_show_missing=True,
-        maxticks=15, 
-        marker_size=2, 
-        alpha_missing=0.2,
-        start="2024-01-01",
-    ):
-    """
-    Plots a single time series (pandas Series) and saves to file.
-    Highlights missing business days as a semi-transparent red region.
-    """
-    series = series.squeeze()
-    
-    fig, ax = plt.subplots(figsize=(10,5))
-    
-    series_trunc = series.loc[start:].dropna()
-    series_trunc = series_trunc.squeeze()
-
-    ax.plot(series_trunc.index, series_trunc.values, marker='o', linestyle='-', markersize=marker_size)
-    
-    if is_show_missing:
-        _shade_missing_business_days(ax, series_trunc, alpha_missing)
-        ax.axvspan(
-            series_trunc.index.min(),
-            series_trunc.index.min(),
-            color="red",
-            alpha=alpha_missing,
-            label="Missing B-days",
-        )
-
-    if title:
-        ax.set_title(title)
-    
-    _format_time_axis(ax, maxticks=maxticks)
-    
-    fig.savefig(filename, bbox_inches='tight')
-    plt.close(fig)
-
-
-def plot_multiple_series(
-        series_list, 
-        filename, 
-        title=None, 
-        is_show_missing=True, 
-        marker_size=2, 
-        alpha_missing=0.2,
-        start="2024-01-01",
-    ):
-    """
-    Plots multiple time series (pandas Series) on the same figure and saves to file.
-    series_list: list of (series, label) tuples
-    """
-    
-    fig, ax = plt.subplots(figsize=(10,5))
-
-    for i, (series, label) in enumerate(series_list):
-        series_trunc = series.loc[start:].dropna()
-        series_trunc = series_trunc.squeeze()
-        
-        ax.plot(series_trunc.index, series_trunc.values, label=label, marker='o', linestyle='-', markersize=marker_size)
-        
-        if is_show_missing:
-            _shade_missing_business_days(ax, series_trunc, alpha_missing)
-    
-    # Make missing days legend
-    if is_show_missing:
-        ax.axvspan(
-            series_trunc.index.min(),
-            series_trunc.index.min(),
-            color="red",
-            alpha=alpha_missing,
-            label="Missing B-days",
-        )
-
-    if title:
-        ax.set_title(title)
-    
-    if any(label for _, label in series_list):
-        ax.legend()
-    
-    _format_time_axis(ax)
-    
-    fig.savefig(filename, bbox_inches='tight')
-    plt.close(fig)
-
-
 # def plot_with_signals(adj_prices, ema, signal, column, output_dir):
 #     price = adj_prices[column]
 #     ema_col = ema[column]
@@ -919,7 +823,9 @@ def save_interactive_plot(
     ext = parts[1] if len(parts) > 1 else ""
     filename = f"{base}{suffix}.{ext}" if ext else f"{base}{suffix}"
 
-    out_path = cfg.fig_dir / filename
+    out_dir = cfg.out_dir / "interactive"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / filename
     fig.write_html(out_path)
 
     print(f"Saved interactive plot: {out_path}")
